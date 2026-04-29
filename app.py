@@ -1247,8 +1247,8 @@ st.markdown(f"""
 
 # ── ONGLETS ────────────────────────────────────────────────────────────────────
 tabs=st.tabs(["Marketing","Demande","Production","Finance","Orchestrateur"])
-with tabs[0]: render_tab("marketing")
-with tabs[1]: render_tab("demande")
-with tabs[2]: render_tab("production")
-with tabs[3]: render_tab("finance")
-with tabs[4]: render_orchestrateur()
+with tabs[0]: render_tab("Marketing")
+with tabs[1]: render_tab("Demande")
+with tabs[2]: render_tab("Production")
+with tabs[3]: render_tab("Finance")
+with tabs[4]: render_Orchestrateur()
