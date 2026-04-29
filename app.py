@@ -261,14 +261,31 @@ def fmt(text):
 
 # ── MRP ────────────────────────────────────────────────────────────────────────
 def mrp_calc(dfs, overrides=None):
+    """MRP universel — détecte automatiquement le format."""
     df=None; lc=None
+    # Détection format MRP standard (colonne label + colonnes semaines)
     for d in dfs.values():
         for c in d.columns:
-            if str(c).lower() in ("donnees","data field","data fields"): df=d; lc=c; break
+            if str(c).lower() in ("donnees","data field","data fields","label","description","libelle"):
+                df=d; lc=c; break
         if df is not None: break
-    if df is None: df=list(dfs.values())[0]; lc=df.columns[1]
-    weeks=[c for c in df.columns if c not in [df.columns[0],lc,"Resource","resource"]
-           and not str(c).lower().startswith("unnamed")]
+    # Fallback : cherche la colonne avec le plus de labels texte
+    if df is None:
+        for d in dfs.values():
+            str_cols=[c for c in d.columns if d[c].dtype==object]
+            if len(str_cols)>=2:
+                df=d; lc=str_cols[1] if len(str_cols)>1 else str_cols[0]; break
+    if df is None: df=list(dfs.values())[0]; lc=df.columns[min(1,len(df.columns)-1)]
+    # Détecte les colonnes temps (W34 Y23, Jan-2020, Trim 1, T1, 1, 2...)
+    skip_cols={str(df.columns[0]),str(lc),"Resource","resource","NaN","nan",""}
+    weeks=[c for c in df.columns
+           if str(c).strip() not in skip_cols
+           and not str(c).lower().startswith("unnamed")
+           and not str(c).lower().startswith("nan")]
+    # Si aucune semaine trouvée, prend toutes les colonnes numériques
+    if not weeks:
+        weeks=[c for c in df.columns if df[c].dtype in [np.float64,np.int64]
+               and str(c).strip() not in skip_cols]
     def gs(*kws):
         for _,row in df.iterrows():
             if all(k.lower() in str(row[lc]).lower() for k in kws): return {w:cn(row[w]) for w in weeks}
@@ -310,214 +327,149 @@ def parse_ov(q,weeks):
 
 # ── DEMANDE ────────────────────────────────────────────────────────────────────
 def demand_calc(dfs):
+    """
+    Extraction universelle de demande — supporte TOUS les formats :
+    - Format article_report_merged (Series/KPIs/Methods)
+    - Format LES/HW (Demande D, Demande n,k)
+    - Format générique (colonnes numériques temporelles)
+    - Format tableau simple (1 colonne numérique = 1 série)
+    """
     df_s=df_k=None
     for sh,d in dfs.items():
         sl=sh.lower()
         if "series" in sl or "serie" in sl: df_s=d
         elif "kpi" in sl or "compare" in sl: df_k=d
-    if df_s is None: df_s=list(dfs.values())[0]
-    ac=df_s.columns[0]; fc=df_s.columns[1]
-    tc=[c for c in df_s.columns if c not in [ac,fc] and not str(c).lower().startswith("unnamed")]
-    arts={}; cur=None
-    for _,row in df_s.iterrows():
-        av=str(row[ac]).strip()
-        if av and av.lower() not in ("nan",""): cur=av
-        if not cur: continue
-        arts.setdefault(cur,{})[str(row[fc]).strip()]=pd.Series([cn(row[c]) for c in tc],index=tc,dtype=float)
+
     MN=["Jan","Fev","Mar","Avr","Mai","Jun","Jul","Aou","Sep","Oct","Nov","Dec"]
     res={}
-    for art,fields in arts.items():
-        hk=next((k for k in fields if "calculation history" in k.lower()),None)
-        sk=next((k for k in fields if "statistical" in k.lower() and "forecast" in k.lower()),None)
-        if hk is None: continue
-        h=fields[hk].dropna(); h=h[h>0]
-        if len(h)<3: continue
-        v=h.values.astype(float); n=len(v)
-        mn=round(float(np.mean(v)),1); std=round(float(np.std(v)),1)
-        cv=round(std/mn*100,1) if mn>0 else 0
-        tr=round(float(np.polyfit(np.arange(n),v,1)[0]),2)
-        monthly={}
-        for i,val in enumerate(v):
-            if val>0: monthly.setdefault(i%12,[]).append(val)
-        mall=np.mean(v[v>0]) if len(v[v>0])>0 else 1
-        fac={m:round(np.mean(vs)/mall,3) for m,vs in monthly.items()}
-        seas=np.std(list(fac.values()))/mall*100>15 if fac else False
-        best_a,best_mae=0.3,np.inf
-        for alpha in [.1,.2,.3,.4,.5,.6,.7,.8,.9]:
-            ft=[v[0]]
-            for vv in v[1:]: ft.append(alpha*vv+(1-alpha)*ft[-1])
-            mae=np.mean(np.abs(v-np.array(ft)))
-            if mae<best_mae: best_mae,best_a=mae,alpha
-        les=[v[0]]
-        for vv in v[1:]: les.append(best_a*vv+(1-best_a)*les[-1])
-        les_mape=round(float(np.mean(np.abs((v-np.array(les))/(v+1e-9)))*100),1)
-        les_rmse=round(float(np.sqrt(np.mean((v-np.array(les))**2))),1)
-        # HW
-        hl_v=[v[0]]; ht=[v[1]-v[0] if len(v)>1 else 0]
-        for vv in v[1:]:
-            nl=.3*vv+.7*(hl_v[-1]+ht[-1]); nt=.1*(nl-hl_v[-1])+.9*ht[-1]
-            hl_v.append(nl); ht.append(nt)
-        hw_fit=[hl_v[i]+ht[i] for i in range(len(v))]
-        hw_mape=round(float(np.mean(np.abs((v-np.array(hw_fit[:len(v)]))/(v+1e-9)))*100),1)
-        hw_mae=round(float(np.mean(np.abs(v-np.array(hw_fit[:len(v)])))),1)
-        hw_rmse=round(float(np.sqrt(np.mean((v-np.array(hw_fit[:len(v)]))**2))),1)
-        # MA
-        w6=min(6,n//2); ma_v=np.convolve(v,np.ones(w6)/w6,'valid')
+
+    # ── FORMAT 1 : article_report_merged (Series + KPIs) ─────────────────────
+    if df_s is not None and df_s.shape[1] > 10:
+        ac=df_s.columns[0]; fc=df_s.columns[1]
+        tc=[c for c in df_s.columns if c not in [ac,fc] and not str(c).lower().startswith("unnamed")]
+        arts={}; cur=None
+        for _,row in df_s.iterrows():
+            av=str(row[ac]).strip()
+            if av and av.lower() not in ("nan",""): cur=av
+            if not cur: continue
+            arts.setdefault(cur,{})[str(row[fc]).strip()]=pd.Series([cn(row[c]) for c in tc],index=tc,dtype=float)
+        for art,fields in arts.items():
+            hk=next((k for k in fields if "calculation history" in k.lower()),None)
+            sk=next((k for k in fields if "statistical" in k.lower() and "forecast" in k.lower()),None)
+            if hk is None: continue
+            h=fields[hk].dropna(); h=h[h>0]
+            if len(h)<3: continue
+            mape_e=mae_e=0.0
+            if df_k is not None:
+                kr=df_k[df_k[df_k.columns[0]].astype(str).str.contains(art[:10],na=False,case=False)]
+                if not kr.empty: mape_e=cn(kr.iloc[0].iloc[2]); mae_e=cn(kr.iloc[0].iloc[1])
+            fc_erp=[]
+            if sk:
+                sv=fields[sk].dropna(); sv=sv[sv>0]
+                n_h=len(h)
+                if len(sv)>n_h: fc_erp=[round(float(x),0) for x in sv.values[n_h:n_h+6]]
+            res[art]=_build_stats(h.values.astype(float), art, mape_e, mae_e, fc_erp, MN)
+        if res: return res
+
+    # ── FORMAT 2 : LES/HW/MBS — cherche colonne "Demande" ────────────────────
+    for sh,df in dfs.items():
+        # Chercher la ligne header contenant "Demande" ou "Demand"
+        header_row=None
+        df_raw=df.copy()
+        for i in range(min(8,len(df_raw))):
+            row_str=' '.join(str(v) for v in df_raw.iloc[i]).lower()
+            if 'demande' in row_str or 'demand' in row_str:
+                header_row=i; break
+        if header_row is not None:
+            df2=pd.read_excel(
+                list(dfs.keys())[0] if len(dfs)==1 else sh,
+                header=header_row) if False else df_raw.copy()
+            # Re-parse avec le bon header
+            import io
+            df2=df_raw.iloc[header_row:].copy()
+            df2.columns=[str(v).strip() for v in df_raw.iloc[header_row]]
+            df2=df2.iloc[1:].reset_index(drop=True)
+            dem_col=next((c for c in df2.columns
+                         if 'demande' in str(c).lower() or
+                         ('demand' in str(c).lower() and 'unnamed' not in str(c).lower())),None)
+            if dem_col:
+                series=df2[dem_col].apply(cn).dropna()
+                series=series[series>0]
+                if len(series)>=3:
+                    art_name=f"{sh} — {dem_col}"
+                    res[art_name]=_build_stats(series.values.astype(float),art_name,0,0,[],MN)
+        elif not res:
+            # FORMAT 3 : colonnes numériques directes
+            num_cols=[c for c in df.columns
+                      if df[c].dtype in [np.float64,np.int64]
+                      and df[c].dropna().shape[0]>=3
+                      and not str(c).lower().startswith("unnamed")]
+            str_cols=df.select_dtypes(exclude=[np.number]).columns.tolist()
+            if num_cols:
+                for nc in num_cols[:4]:
+                    series=df[nc].apply(cn).dropna(); series=series[series>0]
+                    if len(series)>=3:
+                        art_name=f"{sh} — {nc}"
+                        res[art_name]=_build_stats(series.values.astype(float),art_name,0,0,[],MN)
+    return res
+
+def _build_stats(v, art_name, mape_e, mae_e, fc_erp, MN):
+    """Calcule toutes les statistiques pour une série temporelle."""
+    n=len(v)
+    mn=round(float(np.mean(v)),1); std=round(float(np.std(v)),1)
+    cv=round(std/mn*100,1) if mn>0 else 0
+    tr=round(float(np.polyfit(np.arange(n),v,1)[0]),2)
+    monthly={}
+    for i,val in enumerate(v):
+        if val>0: monthly.setdefault(i%12,[]).append(val)
+    mall=np.mean(v[v>0]) if len(v[v>0])>0 else 1
+    fac={m:round(np.mean(vs)/mall,3) for m,vs in monthly.items()}
+    seas=np.std(list(fac.values()))/mall*100>15 if fac else False
+    # LES optimisé
+    best_a,best_mae=0.3,np.inf
+    for alpha in [.1,.2,.3,.4,.5,.6,.7,.8,.9]:
+        ft=[v[0]]
+        for vv in v[1:]: ft.append(alpha*vv+(1-alpha)*ft[-1])
+        mae=np.mean(np.abs(v-np.array(ft)))
+        if mae<best_mae: best_mae,best_a=mae,alpha
+    les=[v[0]]
+    for vv in v[1:]: les.append(best_a*vv+(1-best_a)*les[-1])
+    les_mape=round(float(np.mean(np.abs((v-np.array(les))/(v+1e-9)))*100),1)
+    les_rmse=round(float(np.sqrt(np.mean((v-np.array(les))**2))),1)
+    # HW
+    hl_v=[v[0]]; ht=[v[1]-v[0] if n>1 else 0]
+    for vv in v[1:]:
+        nl=.3*vv+.7*(hl_v[-1]+ht[-1]); nt=.1*(nl-hl_v[-1])+.9*ht[-1]
+        hl_v.append(nl); ht.append(nt)
+    hw_fit=[hl_v[i]+ht[i] for i in range(n)]
+    hw_mape=round(float(np.mean(np.abs((v-np.array(hw_fit))/(v+1e-9)))*100),1)
+    hw_mae=round(float(np.mean(np.abs(v-np.array(hw_fit)))),1)
+    hw_rmse=round(float(np.sqrt(np.mean((v-np.array(hw_fit))**2))),1)
+    # MA
+    w6=min(6,n//2) if n>=6 else max(1,n//2)
+    if w6>0 and len(v)>=w6:
+        ma_v=np.convolve(v,np.ones(w6)/w6,'valid')
         ma_mape=round(float(np.mean(np.abs((v[w6-1:]-ma_v)/(v[w6-1:]+1e-9)))*100),1)
         ma_mae=round(float(np.mean(np.abs(v[w6-1:]-ma_v))),1)
         ma_rmse=round(float(np.sqrt(np.mean((v[w6-1:]-ma_v)**2))),1)
-        fc_py=[round(float(v[-1])+tr*i,0) for i in range(1,7)]
-        fc_hw=[round(hl_v[-1]+ht[-1]*i,0) for i in range(1,7)]
-        fc_erp=[]
-        if sk:
-            sv=fields[sk].dropna(); sv=sv[sv>0]
-            if len(sv)>n: fc_erp=[round(float(x),0) for x in sv.values[n:n+6]]
-        mape_e=mae_e=rmse_e=0.0
-        if df_k is not None:
-            kr=df_k[df_k[df_k.columns[0]].astype(str).str.contains(art[:10],na=False,case=False)]
-            if not kr.empty: mape_e=cn(kr.iloc[0].iloc[2]); mae_e=cn(kr.iloc[0].iloc[1])
-        bm=max(fac,key=fac.get) if fac else 0; wm=min(fac,key=fac.get) if fac else 0
-        bst="LES" if les_mape<=hw_mape and les_mape<=ma_mape else ("HW" if hw_mape<=ma_mape else "MA")
-        res[art]={"n":n,"mean":mn,"std":std,"cv":cv,"trend":tr,"seasonal":seas,
-                  "last":float(v[-1]),"les_mape":les_mape,"les_mae":round(best_mae,1),
-                  "les_rmse":les_rmse,"les_alpha":best_a,
-                  "hw_mape":hw_mape,"hw_mae":hw_mae,"hw_rmse":hw_rmse,
-                  "ma_mape":ma_mape,"ma_mae":ma_mae,"ma_rmse":ma_rmse,
-                  "fc_py":fc_py,"fc_hw":fc_hw,"fc_erp":fc_erp,
-                  "mape_erp":mape_e,"mae_erp":mae_e,"MN":MN,
-                  "factors":fac,"best_m":bm,"worst_m":wm,"best":bst,"hist":h}
-    return res
+    else:
+        ma_mape=ma_mae=ma_rmse=0.0
+    fc_py=[round(float(v[-1])+tr*i,0) for i in range(1,7)]
+    fc_hw=[round(hl_v[-1]+ht[-1]*i,0) for i in range(1,7)]
+    bst="LES" if les_mape<=hw_mape and les_mape<=ma_mape else ("HW" if hw_mape<=ma_mape else "MA")
+    # Histogramme sous forme de Series pour le dashboard
+    hist=pd.Series(v,name=art_name)
+    return {"n":n,"mean":mn,"std":std,"cv":cv,"trend":tr,"seasonal":seas,
+            "last":float(v[-1]),"les_mape":les_mape,"les_mae":round(best_mae,1),
+            "les_rmse":les_rmse,"les_alpha":best_a,
+            "hw_mape":hw_mape,"hw_mae":hw_mae,"hw_rmse":hw_rmse,
+            "ma_mape":ma_mape,"ma_mae":ma_mae,"ma_rmse":ma_rmse,
+            "fc_py":fc_py,"fc_hw":fc_hw,"fc_erp":fc_erp,
+            "mape_erp":mape_e,"mae_erp":mae_e,"MN":MN,
+            "factors":fac,"best_m":max(fac,key=fac.get) if fac else 0,
+            "worst_m":min(fac,key=fac.get) if fac else 0,
+            "best":bst,"hist":hist}
 
-# ── ANALYSES PRODUCTION ────────────────────────────────────────────────────────
-def sc(s):
-    """Status color span."""
-    c={"SURCHARGE":"#dc2626","ALERTE":"#d97706","OK":"#16a34a"}.get(s,"#374151")
-    return f'<span style="color:{c};font-weight:700">{s}</span>'
-
-def prod_mrp(dfs, q=""):
-    mrp=mrp_calc(dfs,{}); ov=parse_ov(q,mrp["weeks"]) if q else {}
-    if ov: mrp=mrp_calc(dfs,ov)
-    p=mrp["p"]; W=mrp["weeks"]
-    n_s=sum(1 for x in mrp["status"] if x=="SURCHARGE")
-    n_a=sum(1 for x in mrp["status"] if x=="ALERTE")
-    ms=max(mrp["sat"]); mi=min(mrp["inv_e"])
-    out=[]
-    # Alertes
-    peaks=[(W[i],mrp["gross"][i]) for i in range(len(W)) if mrp["gross"][i]>p["max_u"]*3]
-    if peaks:
-        w,g=max(peaks,key=lambda x:x[1]); r=round(g/p["max_u"],1)
-        out.append(f'<div class="ae"><strong>Pic critique</strong> : {w.replace(" Y23","")} demande {g:,.0f} U/sem — cap. max {p["max_u"]:.0f} U (x{r}). Sous-traitance obligatoire.</div>')
-    if mi<0:
-        fi=next((W[i] for i in range(len(W)) if mrp["inv_e"][i]<0),None)
-        fv=next((mrp["inv_e"][i] for i in range(len(W)) if mrp["inv_e"][i]<0),0)
-        if fi: out.append(f'<div class="ae"><strong>Rupture stock</strong> : des {fi.replace(" Y23","")}, stock = {fv:,.0f} U — cumule a {mi:,.0f} U en {W[-1].replace(" Y23","")}.</div>')
-    if n_s==0: out.append(f'<div class="ag">Aucune surcharge. Saturation max {ms:.1f}%.</div>')
-    # Tableau MRP
-    hd=["Periode","Gross Req","Charge PHR","Cap PHR","Surplus PHR","Sat %","Net Req","PO","Plan ajuste","Stock fin","Statut"]
-    rows=[]; cls=[]
-    for i,w in enumerate(W):
-        wl=w.replace(" Y23","").replace(" Y2023","")
-        adj=int(min(mrp["gross"][i],p["max_u"])) if mrp["status"][i]=="SURCHARGE" else int(mrp["plan"][i])
-        rows.append([wl,f"{mrp['gross'][i]:,.0f}",f"{mrp['charge'][i]:,.1f}",f"{mrp['cap'][i]:,.0f}",
-                     f"{mrp['surplus'][i]:,.1f}",f"{mrp['sat'][i]:.1f}%",f"{mrp['net'][i]:,.0f}",
-                     f"{mrp['po'][i]:,.0f}",f"{adj:,}",f"{mrp['inv_e'][i]:,.0f}",sc(mrp["status"][i])])
-        cls.append("surge" if mrp["status"][i]=="SURCHARGE" else "alrt" if mrp["status"][i]=="ALERTE" else "")
-    out.append(T(hd,rows,cls,"Tableau MRP Complet — 19 periodes"))
-    out.append(S("MRP",[
-        f"• <strong>{n_s}/{len(W)}</strong> surcharges — <strong>{n_a}</strong> alertes.",
-        f"• Saturation max : <strong>{ms:.1f}%</strong> | Capacite Fill-L1 : {p['cap_v']:.0f} PHR/sem.",
-        f"• Stock min projete : <strong>{mi:,.0f} U</strong>{'  (RUPTURE)' if mi<0 else ''}.",
-        f"• Max nom. : <strong>{p['max_u']:.0f} U/sem</strong> | +25%HS : <strong>{p['cap_v']*1.25/p['var_v']:.0f} U/sem</strong>.",
-    ]))
-    # Stock
-    hd2=["Periode","Stock debut","+ Production","- Gross Req","= Stock fin","Statut"]
-    rows2=[]; cls2=[]
-    for i,w in enumerate(W):
-        wl=w.replace(" Y23",""); fin=mrp["inv_e"][i]
-        rows2.append([wl,f"{mrp['inv_s'][i]:,.0f}",f"+{mrp['plan'][i]:,.0f}",
-                      f"-{mrp['gross'][i]:,.0f}",f"{fin:,.0f}",
-                      f'<span style="color:{"#dc2626" if fin<0 else "#16a34a"};font-weight:700">{"RUPTURE" if fin<0 else "OK"}</span>'])
-        cls2.append("surge" if fin<0 else "")
-    out.append(T(hd2,rows2,cls2,"Stock Projete Periode par Periode"))
-    out.append(S("Stock",[
-        f"• Stock initial : <strong>{p['inv0']:,.0f} U</strong>.",
-        f"• <strong>{sum(1 for v in mrp['inv_e'] if v<0)}</strong> periodes en rupture.",
-        f"• Stock final W{len(W)} : <strong>{mrp['inv_e'][-1]:,.0f} U</strong>.",
-    ]))
-    # Options
-    if n_s>0:
-        hs25=round(p["cap_v"]*1.25/p["var_v"],0); hs50=round(p["cap_v"]*1.5/p["var_v"],0)
-        wi=max((i for i in range(len(W)) if mrp["status"][i]=="SURCHARGE"),key=lambda i:mrp["gross"][i])
-        stu=int(mrp["gross"][wi]-p["max_u"])
-        sur_u=round(sum(max(0.0,p["cap_v"]-mrp["charge"][i]) for i in range(len(W)) if mrp["sat"][i]<50)/p["var_v"],0)
-        hd3=["Option","Description","Capacite resultante","Avantage","Risque"]
-        rows3=[
-            ["[A] Reduction","Plafonner a la cap. nominale",f"{p['max_u']:.0f} U/sem","Zero cout","Perte CA possible"],
-            ["[B] HS +25%","Fill-L1 + 350 PHR",f"{hs25:.0f} U/sem","Couvre surcharges faibles","Cout MO +25%"],
-            ["[C] HS +50%","Fill-L1 + 700 PHR",f"{hs50:.0f} U/sem","Meilleure couverture","Cout MO +50%, fatigue"],
-            ["[D] Sous-traitance",f"{stu:,} U a externaliser",f"{p['max_u']:.0f}+{stu:,} U","Couvre les pics","Cout +30-40%, delai 2-4 sem"],
-            ["[E] Anticipation",f"~{sur_u:,.0f} U sur semaines creuses","Utilise surplus W34-W37","Cout nul","Besoin stockage"],
-        ]
-        out.append(T(hd3,rows3, None, "Options d'Action Chiffrees"))
-        out.append(S("Recommandation",[
-            f"• Combiner <strong>[E]</strong> (anticiper {sur_u:,.0f} U) + <strong>[D]</strong> (sous-traiter pics) + <strong>[B]</strong> (HS sur surcharges residuelles).",
-            "• <strong>Verdict : GO CONDITIONNEL</strong> — plan faisable avec mise en oeuvre des options ci-dessus.",
-        ]))
-    # IA short comment
-    facts=f"Fill-L1 cap={p['cap_v']:.0f}PHR max={p['max_u']:.0f}U/sem {n_s}/{len(W)} surcharges sat={ms:.0f}% stock_min={mi:.0f}U"
-    cmt=groq("Agent Production S&OP. 2 phrases : verdict GO/NO-GO + 1 action prioritaire chiffree.",facts,300)
-    out.append(f'<div class="ai" style="margin-top:.3rem"><strong>Verdict IA :</strong> {cmt}</div>')
-    return "".join(out)
-
-def prod_surcharges(dfs):
-    mrp=mrp_calc(dfs,{}); p=mrp["p"]; W=mrp["weeks"]
-    surge=[(i,W[i]) for i in range(len(W)) if mrp["status"][i]=="SURCHARGE"]
-    if not surge: return '<div class="ag"><strong>Aucune surcharge</strong> sur les 19 periodes. Capacite suffisante.</div>'
-    hs25=round(p["cap_v"]*1.25/p["var_v"],0); hs50=round(p["cap_v"]*1.5/p["var_v"],0)
-    hd=["Periode","Gross Req","Charge PHR","Cap PHR","Deficit PHR","Sat %","Deficit U","HS+25%?","HS+50%?"]
-    rows=[]; cls=[]
-    for i,w in enumerate(W):
-        if mrp["status"][i]!="SURCHARGE": continue
-        wl=w.replace(" Y23",""); du=round(abs(mrp["surplus"][i])/p["var_v"],0)
-        ok25="OUI" if hs25>=mrp["gross"][i] else "NON"
-        ok50="OUI" if hs50>=mrp["gross"][i] else "NON"
-        c25=f'<span style="color:{"#16a34a" if ok25=="OUI" else "#dc2626"};font-weight:700">{ok25}</span>'
-        c50=f'<span style="color:{"#16a34a" if ok50=="OUI" else "#dc2626"};font-weight:700">{ok50}</span>'
-        rows.append([wl,f"{mrp['gross'][i]:,.0f}",f"{mrp['charge'][i]:,.1f}",f"{mrp['cap'][i]:,.0f}",
-                     f"{abs(mrp['surplus'][i]):,.1f}",f"{mrp['sat'][i]:.1f}%",f"{du:,.0f}",c25,c50])
-        cls.append("surge")
-    out=[T(hd,rows,cls,"Periodes en Surcharge Capacite")]
-    out.append(S("Surcharges",[
-        f"• <strong>{len(surge)}/{len(W)}</strong> semaines en surcharge Fill-L1.",
-        f"• Saturation max : <strong>{max(mrp['sat'][i] for i,_ in surge):.1f}%</strong>.",
-        f"• Deficit total : <strong>{round(sum(abs(mrp['surplus'][i]) for i,_ in surge),1):,.1f} PHR</strong>.",
-        f"• HS+25% couvre : <strong>{sum(1 for i,_ in surge if hs25>=mrp['gross'][i])}/{len(surge)}</strong> surcharges.",
-        f"• HS+50% couvre : <strong>{sum(1 for i,_ in surge if hs50>=mrp['gross'][i])}/{len(surge)}</strong> surcharges.",
-    ]))
-    return "".join(out)
-
-def prod_sim30(dfs):
-    mrp_b=mrp_calc(dfs,{})
-    ov30={w:round(mrp_b["gross"][i]*1.3,0) for i,w in enumerate(mrp_b["weeks"])}
-    mrp30=mrp_calc(dfs,ov30); W=mrp_b["weeks"]
-    ns_b=sum(1 for s in mrp_b["status"] if s=="SURCHARGE")
-    ns30=sum(1 for s in mrp30["status"] if s=="SURCHARGE")
-    hd=["Periode","Gross Avant","Gross +30%","Surplus Avant","Surplus Apres","Statut Avant","Statut Apres"]
-    rows=[]; cls=[]
-    for i,w in enumerate(W):
-        wl=w.replace(" Y23","")
-        rows.append([wl,f"{mrp_b['gross'][i]:,.0f}",f"{mrp30['gross'][i]:,.0f}",
-                     f"{mrp_b['surplus'][i]:,.1f}",f"{mrp30['surplus'][i]:,.1f}",
-                     sc(mrp_b["status"][i]),sc(mrp30["status"][i])])
-        cls.append("surge" if mrp30["status"][i]=="SURCHARGE" else "alrt" if mrp30["status"][i]=="ALERTE" else "")
-    out=[T(hd,rows,cls,"Simulation Hausse Demande +30%")]
-    out.append(S("Simulation +30%",[
-        f"• Surcharges avant : <strong>{ns_b}</strong> — apres : <strong>{ns30}</strong> (+{ns30-ns_b}).",
-        f"• Stock min avant : <strong>{min(mrp_b['inv_e']):,.0f} U</strong> — apres : <strong>{min(mrp30['inv_e']):,.0f} U</strong>.",
-        f"• Saturation max avant : <strong>{max(mrp_b['sat']):.1f}%</strong> — apres : <strong>{max(mrp30['sat']):.1f}%</strong>.",
-        f"• {'CRITIQUE' if ns30>ns_b+3 else 'Situation moderee'} — renforcer la capacite avant toute hausse de demande.",
-    ]))
-    return "".join(out)
 
 # ── ANALYSES DEMANDE / MARKETING ──────────────────────────────────────────────
 def dem_auto(dfs, mode="demande"):
